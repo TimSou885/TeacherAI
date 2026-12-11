@@ -1,0 +1,431 @@
+# PDA MaintenanceLog — SQL + VBA
+
+## 1. CREATE TABLE
+
+```sql
+USE [DB_Facility];
+GO
+
+CREATE TABLE dbo.PDA_Fact_MaintenanceLog (
+  MaintenanceId              INT IDENTITY(1,1) NOT NULL
+    CONSTRAINT PK_PDA_Fact_MaintenanceLog PRIMARY KEY,
+
+  DeviceId                   INT NOT NULL,
+  Facilities_Asset_No        NVARCHAR(50) NOT NULL,
+
+  LoanId                     INT NULL,
+
+  TM_No                      NVARCHAR(50) NULL,
+  SuggestedBorrowerName      NVARCHAR(100) NULL,
+
+  ReplacementDeviceId        INT NULL,
+  Replacement_Facilities_Asset_No NVARCHAR(50) NULL,
+  ReplacementLoanId          INT NULL,
+
+  ReturnCondition            NVARCHAR(20) NULL,
+  FaultDescription           NVARCHAR(500) NULL,
+  ReportedAt                 DATETIME2(7) NOT NULL
+    CONSTRAINT DF_MaintLog_ReportedAt DEFAULT (SYSUTCDATETIME()),
+  ReportedBy                 NVARCHAR(100) NOT NULL,
+
+  MaintenanceStatus          NVARCHAR(20) NOT NULL
+    CONSTRAINT DF_MaintLog_Status DEFAULT (N'Open'),
+
+  StartedAt                  DATETIME2(7) NULL,
+  CompletedAt                DATETIME2(7) NULL,
+  CancelledAt                DATETIME2(7) NULL,
+
+  HandledBy                  NVARCHAR(100) NULL,
+  ResolutionNotes            NVARCHAR(500) NULL,
+  CancelReason               NVARCHAR(500) NULL,
+
+  CreatedAt                  DATETIME2(7) NOT NULL
+    CONSTRAINT DF_MaintLog_CreatedAt DEFAULT (SYSUTCDATETIME()),
+  UpdatedAt                  DATETIME2(7) NOT NULL
+    CONSTRAINT DF_MaintLog_UpdatedAt DEFAULT (SYSUTCDATETIME()),
+
+  CONSTRAINT CK_MaintLog_Status CHECK (
+    MaintenanceStatus IN (N'Open', N'InProgress', N'Completed', N'Cancelled')
+  ),
+
+  CONSTRAINT FK_MaintLog_Device
+    FOREIGN KEY (DeviceId) REFERENCES dbo.PDA_Dim_Device_Detail (DeviceId),
+
+  CONSTRAINT FK_MaintLog_Loan
+    FOREIGN KEY (LoanId) REFERENCES dbo.PDA_Fact_LoanTransaction (LoanId)
+);
+
+CREATE INDEX IX_MaintLog_Device_Status
+  ON dbo.PDA_Fact_MaintenanceLog (DeviceId, MaintenanceStatus);
+
+CREATE INDEX IX_MaintLog_Status_Reported
+  ON dbo.PDA_Fact_MaintenanceLog (MaintenanceStatus, ReportedAt DESC);
+
+CREATE INDEX IX_MaintLog_Asset
+  ON dbo.PDA_Fact_MaintenanceLog (Facilities_Asset_No);
+
+CREATE INDEX IX_MaintLog_TM
+  ON dbo.PDA_Fact_MaintenanceLog (TM_No);
+GO
+```
+
+> If device PK is `DeviceID`, rename FK column to match.
+
+---
+
+## 2. INSERT inside Return SP (when not normal)
+
+Add inside `facprpo.PDA_usp_ReturnDevice` after loan update / device → Maintenance, same transaction:
+
+```sql
+-- After @DeviceId, @LoanId resolved and device set to Maintenance:
+IF LOWER(@ReturnCondition) <> N'normal'
+BEGIN
+  DECLARE @TM NVARCHAR(50);
+  DECLARE @BorrowerName NVARCHAR(100);
+
+  SELECT @TM = lt.TM_No
+  FROM dbo.PDA_Fact_LoanTransaction lt
+  WHERE lt.LoanId = @LoanId;
+
+  INSERT INTO dbo.PDA_Fact_MaintenanceLog
+  (
+    DeviceId,
+    Facilities_Asset_No,
+    LoanId,
+    TM_No,
+    SuggestedBorrowerName,
+    ReturnCondition,
+    FaultDescription,
+    ReportedBy,
+    MaintenanceStatus
+  )
+  VALUES
+  (
+    @DeviceId,
+    @AssetTag,
+    @LoanId,
+    @TM,
+    @BorrowerName,          -- fill if you have name; else NULL
+    @ReturnCondition,
+    @ReturnRemark,
+    @ReturnedBy,
+    N'Open'
+  );
+END
+```
+
+Optional exchange snapshot (if Return SP also knows replacement):
+
+```sql
+-- When exchange happened in same confirm, pass @ReplacementAssetTag or update log after Issue:
+UPDATE dbo.PDA_Fact_MaintenanceLog
+SET Replacement_Facilities_Asset_No = @ReplacementAssetTag,
+    ReplacementDeviceId = @ReplacementDeviceId,
+    UpdatedAt = SYSUTCDATETIME()
+WHERE MaintenanceId = SCOPE_IDENTITY();  -- or capture @MaintenanceId = SCOPE_IDENTITY() after INSERT
+```
+
+Better: capture id:
+
+```sql
+DECLARE @MaintenanceId INT;
+INSERT INTO dbo.PDA_Fact_MaintenanceLog (...);
+SET @MaintenanceId = SCOPE_IDENTITY();
+```
+
+---
+
+## 3. SP: Start / Complete / Cancel
+
+```sql
+CREATE OR ALTER PROCEDURE facprpo.PDA_usp_StartMaintenance
+  @MaintenanceId INT,
+  @HandledBy     NVARCHAR(100)
+AS
+BEGIN
+  SET NOCOUNT ON;
+  UPDATE dbo.PDA_Fact_MaintenanceLog
+  SET MaintenanceStatus = N'InProgress',
+      StartedAt = SYSUTCDATETIME(),
+      HandledBy = @HandledBy,
+      UpdatedAt = SYSUTCDATETIME()
+  WHERE MaintenanceId = @MaintenanceId
+    AND MaintenanceStatus = N'Open';
+
+  IF @@ROWCOUNT = 0
+    THROW 50051, N'Maintenance log not Open.', 1;
+END;
+GO
+
+CREATE OR ALTER PROCEDURE facprpo.PDA_usp_CompleteMaintenance
+  @MaintenanceId    INT,
+  @HandledBy        NVARCHAR(100),
+  @ResolutionNotes  NVARCHAR(500) = NULL
+AS
+BEGIN
+  SET NOCOUNT ON;
+  SET XACT_ABORT ON;
+
+  BEGIN TRY
+    BEGIN TRAN;
+
+    DECLARE @DeviceId INT;
+
+    SELECT @DeviceId = DeviceId
+    FROM dbo.PDA_Fact_MaintenanceLog
+    WHERE MaintenanceId = @MaintenanceId
+      AND MaintenanceStatus IN (N'Open', N'InProgress');
+
+    IF @DeviceId IS NULL
+      THROW 50052, N'Maintenance log not open/in progress.', 1;
+
+    UPDATE dbo.PDA_Fact_MaintenanceLog
+    SET MaintenanceStatus = N'Completed',
+        CompletedAt = SYSUTCDATETIME(),
+        HandledBy = @HandledBy,
+        ResolutionNotes = @ResolutionNotes,
+        UpdatedAt = SYSUTCDATETIME()
+    WHERE MaintenanceId = @MaintenanceId;
+
+    UPDATE dbo.PDA_Dim_Device_Detail
+    SET Status = N'Spare',
+        UpdatedAt = SYSUTCDATETIME()
+    WHERE DeviceId = @DeviceId;
+
+    COMMIT;
+  END TRY
+  BEGIN CATCH
+    IF @@TRANCOUNT > 0 ROLLBACK;
+    THROW;
+  END CATCH
+END;
+GO
+
+CREATE OR ALTER PROCEDURE facprpo.PDA_usp_CancelMaintenance
+  @MaintenanceId INT,
+  @HandledBy     NVARCHAR(100),
+  @CancelReason  NVARCHAR(500) = NULL,
+  @SetDeviceSpare BIT = 1
+AS
+BEGIN
+  SET NOCOUNT ON;
+  SET XACT_ABORT ON;
+
+  BEGIN TRY
+    BEGIN TRAN;
+
+    DECLARE @DeviceId INT;
+
+    SELECT @DeviceId = DeviceId
+    FROM dbo.PDA_Fact_MaintenanceLog
+    WHERE MaintenanceId = @MaintenanceId
+      AND MaintenanceStatus IN (N'Open', N'InProgress');
+
+    IF @DeviceId IS NULL
+      THROW 50053, N'Maintenance log not cancellable.', 1;
+
+    UPDATE dbo.PDA_Fact_MaintenanceLog
+    SET MaintenanceStatus = N'Cancelled',
+        CancelledAt = SYSUTCDATETIME(),
+        HandledBy = @HandledBy,
+        CancelReason = @CancelReason,
+        UpdatedAt = SYSUTCDATETIME()
+    WHERE MaintenanceId = @MaintenanceId;
+
+    IF @SetDeviceSpare = 1
+      UPDATE dbo.PDA_Dim_Device_Detail
+      SET Status = N'Spare', UpdatedAt = SYSUTCDATETIME()
+      WHERE DeviceId = @DeviceId;
+
+    COMMIT;
+  END TRY
+  BEGIN CATCH
+    IF @@TRANCOUNT > 0 ROLLBACK;
+    THROW;
+  END CATCH
+END;
+GO
+```
+
+---
+
+## 4. View: open maintenance + suggested recipient
+
+```sql
+CREATE OR ALTER VIEW dbo.vw_PDA_OpenMaintenance AS
+SELECT
+  m.MaintenanceId,
+  m.DeviceId,
+  m.Facilities_Asset_No,
+  m.TM_No,
+  m.SuggestedBorrowerName,
+  m.FaultDescription,
+  m.ReturnCondition,
+  m.ReportedAt,
+  m.ReportedBy,
+  m.MaintenanceStatus,
+  m.Replacement_Facilities_Asset_No,
+  m.StartedAt,
+  d.Status AS DeviceStatus
+FROM dbo.PDA_Fact_MaintenanceLog m
+JOIN dbo.PDA_Dim_Device_Detail d ON d.DeviceId = m.DeviceId
+WHERE m.MaintenanceStatus IN (N'Open', N'InProgress');
+GO
+```
+
+---
+
+## 5. VBA — `modData_Maintenance`
+
+```vba
+Attribute VB_Name = "modData_Maintenance"
+Option Explicit
+
+Private Const PROC_START As String = "facprpo.PDA_usp_StartMaintenance"
+Private Const PROC_COMPLETE As String = "facprpo.PDA_usp_CompleteMaintenance"
+Private Const PROC_CANCEL As String = "facprpo.PDA_usp_CancelMaintenance"
+
+Public Function StartMaintenance(ByVal maintenanceId As Long, ByVal handledBy As String) As Boolean
+  StartMaintenance = modData_Sql.ExecStoredProc( _
+    PROC_START, _
+    "@MaintenanceId", maintenanceId, _
+    "@HandledBy", handledBy)
+End Function
+
+Public Function CompleteMaintenance(ByVal maintenanceId As Long, _
+                                    ByVal handledBy As String, _
+                                    Optional ByVal resolutionNotes As String = "") As Boolean
+  CompleteMaintenance = modData_Sql.ExecStoredProc( _
+    PROC_COMPLETE, _
+    "@MaintenanceId", maintenanceId, _
+    "@HandledBy", handledBy, _
+    "@ResolutionNotes", Nz(resolutionNotes, ""))
+End Function
+
+Public Function CancelMaintenance(ByVal maintenanceId As Long, _
+                                  ByVal handledBy As String, _
+                                  Optional ByVal cancelReason As String = "", _
+                                  Optional ByVal setDeviceSpare As Boolean = True) As Boolean
+  CancelMaintenance = modData_Sql.ExecStoredProc( _
+    PROC_CANCEL, _
+    "@MaintenanceId", maintenanceId, _
+    "@HandledBy", handledBy, _
+    "@CancelReason", Nz(cancelReason, ""), _
+    "@SetDeviceSpare", IIf(setDeviceSpare, 1, 0))
+End Function
+
+' Open list from linked view/table
+Public Function OpenMaintenanceRs() As DAO.Recordset
+  Set OpenMaintenanceRs = CurrentDb.OpenRecordset( _
+    "SELECT * FROM dbo_vw_PDA_OpenMaintenance ORDER BY ReportedAt;", _
+    dbOpenSnapshot)
+End Function
+
+Public Function GetOpenLogByAsset(ByVal assetNo As String) As DAO.Recordset
+  Dim sql As String
+  sql = "SELECT TOP 1 * FROM dbo_PDA_Fact_MaintenanceLog " & _
+        "WHERE Facilities_Asset_No='" & modData_Season.SqlQ(assetNo) & "' " & _
+        "AND MaintenanceStatus IN ('Open','InProgress') " & _
+        "ORDER BY ReportedAt DESC;"
+  Set GetOpenLogByAsset = CurrentDb.OpenRecordset(sql, dbOpenSnapshot)
+End Function
+```
+
+---
+
+## 6. VBA — `modBiz_Maintenance`
+
+```vba
+Attribute VB_Name = "modBiz_Maintenance"
+Option Explicit
+
+Public Function Start(ByVal maintenanceId As Long) As Boolean
+  Start = modData_Maintenance.StartMaintenance( _
+    maintenanceId, modUtil_Config.CurrentWindowsUser())
+End Function
+
+Public Function Complete(ByVal maintenanceId As Long, _
+                         Optional ByVal notes As String = "") As Boolean
+  Complete = modData_Maintenance.CompleteMaintenance( _
+    maintenanceId, modUtil_Config.CurrentWindowsUser(), notes)
+End Function
+
+Public Function Cancel(ByVal maintenanceId As Long, _
+                       Optional ByVal reason As String = "") As Boolean
+  If Not modUtil_Error.ShowConfirm("Cancel this maintenance log?") Then Exit Function
+  Cancel = modData_Maintenance.CancelMaintenance( _
+    maintenanceId, modUtil_Config.CurrentWindowsUser(), reason, True)
+End Function
+
+' Suggested recipient for UI
+Public Function GetSuggestedTM(ByVal assetNo As String) As String
+  Dim rs As DAO.Recordset
+  GetSuggestedTM = ""
+  Set rs = modData_Maintenance.GetOpenLogByAsset(assetNo)
+  If Not rs.EOF Then
+    GetSuggestedTM = Nz(rs!TM_No, "")
+  End If
+  rs.Close
+End Function
+```
+
+---
+
+## 7. Form sketch — `FrmMaintenance` buttons
+
+```vba
+Private Sub btnStart_Click()
+  Dim id As Long
+  id = Nz(Me!MaintenanceId, 0)
+  If id = 0 Then Exit Sub
+  If modBiz_Maintenance.Start(id) Then
+    Me.Requery
+    Beep
+  Else
+    modUtil_Error.Show 0, modData_Sql.LastSqlError, "StartMaintenance"
+  End If
+End Sub
+
+Private Sub btnComplete_Click()
+  Dim id As Long
+  id = Nz(Me!MaintenanceId, 0)
+  If id = 0 Then Exit Sub
+  If modBiz_Maintenance.Complete(id, Nz(Me!txtResolutionNotes, "")) Then
+    Me.Requery
+    Beep
+    ' Optional: prompt Issue to suggested TM
+    ' MsgBox "Suggested TM: " & Nz(Me!TM_No, "")
+  Else
+    modUtil_Error.Show 0, modData_Sql.LastSqlError, "CompleteMaintenance"
+  End If
+End Sub
+
+Private Sub btnCancel_Click()
+  Dim id As Long
+  id = Nz(Me!MaintenanceId, 0)
+  If id = 0 Then Exit Sub
+  If modBiz_Maintenance.Cancel(id, Nz(Me!txtCancelReason, "")) Then
+    Me.Requery
+  End If
+End Sub
+```
+
+RecordSource example:
+
+```sql
+SELECT * FROM dbo_vw_PDA_OpenMaintenance ORDER BY ReportedAt;
+```
+
+---
+
+## 8. Flow reminder
+
+```text
+Return Maintenance → SP inserts Log Open (+ Device Maintenance)
+Start → InProgress
+Complete → Completed + Device Spare
+Then Issue to TM_No (suggested) or SwapBack if Replacement_* filled
+```
+
+Log insert is **SQL-side in Return SP**; Access Confirm does not need a separate Insert if Return SP already does it.
