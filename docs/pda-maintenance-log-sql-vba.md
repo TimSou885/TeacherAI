@@ -25,7 +25,7 @@ CREATE TABLE dbo.PDA_Fact_MaintenanceLog (
   ReturnCondition            NVARCHAR(20) NULL,
   FaultDescription           NVARCHAR(500) NULL,
   ReportedAt                 DATETIME2(7) NOT NULL
-    CONSTRAINT DF_MaintLog_ReportedAt DEFAULT (SYSUTCDATETIME()),
+    CONSTRAINT DF_MaintLog_ReportedAt DEFAULT (SYSDATETIME()),
   ReportedBy                 NVARCHAR(100) NOT NULL,
 
   MaintenanceStatus          NVARCHAR(20) NOT NULL
@@ -40,9 +40,9 @@ CREATE TABLE dbo.PDA_Fact_MaintenanceLog (
   CancelReason               NVARCHAR(500) NULL,
 
   CreatedAt                  DATETIME2(7) NOT NULL
-    CONSTRAINT DF_MaintLog_CreatedAt DEFAULT (SYSUTCDATETIME()),
+    CONSTRAINT DF_MaintLog_CreatedAt DEFAULT (SYSDATETIME()),
   UpdatedAt                  DATETIME2(7) NOT NULL
-    CONSTRAINT DF_MaintLog_UpdatedAt DEFAULT (SYSUTCDATETIME()),
+    CONSTRAINT DF_MaintLog_UpdatedAt DEFAULT (SYSDATETIME()),
 
   CONSTRAINT CK_MaintLog_Status CHECK (
     MaintenanceStatus IN (N'Open', N'InProgress', N'Completed', N'Cancelled')
@@ -122,7 +122,7 @@ Optional exchange snapshot (if Return SP also knows replacement):
 UPDATE dbo.PDA_Fact_MaintenanceLog
 SET Replacement_Facilities_Asset_No = @ReplacementAssetTag,
     ReplacementDeviceId = @ReplacementDeviceId,
-    UpdatedAt = SYSUTCDATETIME()
+    UpdatedAt = SYSDATETIME()
 WHERE MaintenanceId = SCOPE_IDENTITY();  -- or capture @MaintenanceId = SCOPE_IDENTITY() after INSERT
 ```
 
@@ -147,9 +147,9 @@ BEGIN
   SET NOCOUNT ON;
   UPDATE dbo.PDA_Fact_MaintenanceLog
   SET MaintenanceStatus = N'InProgress',
-      StartedAt = SYSUTCDATETIME(),
+      StartedAt = SYSDATETIME(),
       HandledBy = @HandledBy,
-      UpdatedAt = SYSUTCDATETIME()
+      UpdatedAt = SYSDATETIME()
   WHERE MaintenanceId = @MaintenanceId
     AND MaintenanceStatus = N'Open';
 
@@ -182,15 +182,15 @@ BEGIN
 
     UPDATE dbo.PDA_Fact_MaintenanceLog
     SET MaintenanceStatus = N'Completed',
-        CompletedAt = SYSUTCDATETIME(),
+        CompletedAt = SYSDATETIME(),
         HandledBy = @HandledBy,
         ResolutionNotes = @ResolutionNotes,
-        UpdatedAt = SYSUTCDATETIME()
+        UpdatedAt = SYSDATETIME()
     WHERE MaintenanceId = @MaintenanceId;
 
     UPDATE dbo.PDA_Dim_Device_Detail
     SET Status = N'Spare',
-        UpdatedAt = SYSUTCDATETIME()
+        UpdatedAt = SYSDATETIME()
     WHERE DeviceId = @DeviceId;
 
     COMMIT;
@@ -227,15 +227,15 @@ BEGIN
 
     UPDATE dbo.PDA_Fact_MaintenanceLog
     SET MaintenanceStatus = N'Cancelled',
-        CancelledAt = SYSUTCDATETIME(),
+        CancelledAt = SYSDATETIME(),
         HandledBy = @HandledBy,
         CancelReason = @CancelReason,
-        UpdatedAt = SYSUTCDATETIME()
+        UpdatedAt = SYSDATETIME()
     WHERE MaintenanceId = @MaintenanceId;
 
     IF @SetDeviceSpare = 1
       UPDATE dbo.PDA_Dim_Device_Detail
-      SET Status = N'Spare', UpdatedAt = SYSUTCDATETIME()
+      SET Status = N'Spare', UpdatedAt = SYSDATETIME()
       WHERE DeviceId = @DeviceId;
 
     COMMIT;
