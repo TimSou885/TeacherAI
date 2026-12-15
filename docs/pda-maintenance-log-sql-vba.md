@@ -73,65 +73,157 @@ GO
 
 ---
 
-## 2. INSERT inside Return SP (when not normal)
+## 2. Full Return SP（含 MaintenanceLog INSERT）
 
-Add inside `facprpo.PDA_usp_ReturnDevice` after loan update / device → Maintenance, same transaction:
+`CREATE OR ALTER` 整支貼上即可。順序：找 Device → 找開著 Loan → 結案 Loan → 改 Device → **非 normal 才 INSERT Log** → COMMIT。
+
+> 若你現有 Device 主鍵是 `DeviceID`、狀態欄是 `Device_Status`，把下面 `DeviceId`／`Status` 改成實際欄名。
 
 ```sql
--- After @DeviceId, @LoanId resolved and device set to Maintenance:
-IF LOWER(@ReturnCondition) <> N'normal'
+USE [DB_Facility];
+GO
+
+CREATE OR ALTER PROCEDURE facprpo.PDA_usp_ReturnDevice
+  @AssetTag          NVARCHAR(50),
+  @ReturnCondition   NVARCHAR(20),          -- Access 傳 'normal' | 'maintenance'
+  @ReturnRemark      NVARCHAR(500) = NULL,
+  @ReturnedBy        NVARCHAR(100)
+AS
 BEGIN
-  DECLARE @TM NVARCHAR(50);
-  DECLARE @BorrowerName NVARCHAR(100);
+  SET NOCOUNT ON;
+  SET XACT_ABORT ON;
 
-  SELECT @TM = lt.TM_No
-  FROM dbo.PDA_Fact_LoanTransaction lt
-  WHERE lt.LoanId = @LoanId;
+  DECLARE @DeviceId       INT;
+  DECLARE @LoanId         INT;
+  DECLARE @TM             NVARCHAR(50);
+  DECLARE @BorrowerName   NVARCHAR(100);
+  DECLARE @NewStatus      NVARCHAR(20);
+  DECLARE @Cond           NVARCHAR(20);
+  DECLARE @MaintenanceId  INT;
 
-  INSERT INTO dbo.PDA_Fact_MaintenanceLog
-  (
-    DeviceId,
-    Facilities_Asset_No,
-    LoanId,
-    TM_No,
-    SuggestedBorrowerName,
-    ReturnCondition,
-    FaultDescription,
-    ReportedBy,
-    MaintenanceStatus
-  )
-  VALUES
-  (
-    @DeviceId,
-    @AssetTag,
-    @LoanId,
-    @TM,
-    @BorrowerName,          -- fill if you have name; else NULL
-    @ReturnCondition,
-    @ReturnRemark,
-    @ReturnedBy,
-    N'Open'
-  );
+  SET @Cond = LOWER(LTRIM(RTRIM(@ReturnCondition)));
+  SET @NewStatus = CASE
+                     WHEN @Cond = N'normal' THEN N'Spare'
+                     ELSE N'Maintenance'
+                   END;
+
+  BEGIN TRY
+    BEGIN TRAN;
+
+    --------------------------------------------------
+    -- ① 找借出中裝置
+    --------------------------------------------------
+    SELECT @DeviceId = d.DeviceId
+    FROM dbo.PDA_Dim_Device_Detail AS d WITH (UPDLOCK, ROWLOCK)
+    WHERE d.Facilities_Asset_No = @AssetTag
+      AND d.Status = N'In Operation';
+
+    IF @DeviceId IS NULL
+      THROW 50002, N'Device not found or not In Operation.', 1;
+
+    --------------------------------------------------
+    -- ② 找未結案 Loan（必須有）
+    --------------------------------------------------
+    SELECT
+      @LoanId       = lt.LoanId,
+      @TM           = lt.TM_No,
+      @BorrowerName = NULL   -- 若 Loan／職員表有姓名欄，在此 SELECT 填入
+    FROM dbo.PDA_Fact_LoanTransaction AS lt WITH (UPDLOCK, ROWLOCK)
+    WHERE lt.DeviceId = @DeviceId
+      AND lt.ReturnedAt IS NULL;
+
+    IF @LoanId IS NULL
+      THROW 50003, N'Open loan not found for device.', 1;
+
+    --------------------------------------------------
+    -- ③ 結案 Loan
+    --------------------------------------------------
+    UPDATE dbo.PDA_Fact_LoanTransaction
+    SET
+      ReturnedAt      = SYSDATETIME(),
+      ReturnCondition = @Cond,
+      ReturnRemark    = @ReturnRemark,
+      ReturnedBy      = @ReturnedBy
+    WHERE LoanId = @LoanId;
+
+    --------------------------------------------------
+    -- ④ 改 Device：normal→Spare；其餘→Maintenance
+    --------------------------------------------------
+    UPDATE dbo.PDA_Dim_Device_Detail
+    SET
+      Status    = @NewStatus,
+      UpdatedAt = SYSDATETIME()   -- 無 UpdatedAt 欄就刪此行
+    WHERE DeviceId = @DeviceId;
+
+    --------------------------------------------------
+    -- ⑤ 送修／非 normal → INSERT MaintenanceLog（同一交易）
+    --------------------------------------------------
+    IF @Cond <> N'normal'
+    BEGIN
+      INSERT INTO dbo.PDA_Fact_MaintenanceLog
+      (
+        DeviceId,
+        Facilities_Asset_No,
+        LoanId,
+        TM_No,
+        SuggestedBorrowerName,
+        ReturnCondition,
+        FaultDescription,
+        ReportedBy,
+        MaintenanceStatus
+      )
+      VALUES
+      (
+        @DeviceId,
+        @AssetTag,
+        @LoanId,
+        @TM,
+        @BorrowerName,
+        @Cond,
+        @ReturnRemark,
+        @ReturnedBy,
+        N'Open'
+      );
+
+      SET @MaintenanceId = SCOPE_IDENTITY();
+      -- 換機替換機號由 Access 另一次 Issue 寫入；此處不處理
+    END
+
+    COMMIT;
+
+    -- 可選：回傳維修單號給 Access（Access 現可不讀）
+    SELECT
+      @DeviceId      AS DeviceId,
+      @LoanId        AS LoanId,
+      @NewStatus     AS NewStatus,
+      @MaintenanceId AS MaintenanceId;
+  END TRY
+  BEGIN CATCH
+    IF @@TRANCOUNT > 0 ROLLBACK;
+    THROW;
+  END CATCH
 END
+GO
 ```
 
-Optional exchange snapshot (if Return SP also knows replacement):
+驗收（SSMS）：
 
 ```sql
--- When exchange happened in same confirm, pass @ReplacementAssetTag or update log after Issue:
-UPDATE dbo.PDA_Fact_MaintenanceLog
-SET Replacement_Facilities_Asset_No = @ReplacementAssetTag,
-    ReplacementDeviceId = @ReplacementDeviceId,
-    UpdatedAt = SYSDATETIME()
-WHERE MaintenanceId = SCOPE_IDENTITY();  -- or capture @MaintenanceId = SCOPE_IDENTITY() after INSERT
-```
+-- 正常歸還：不應有新 Log
+EXEC facprpo.PDA_usp_ReturnDevice
+  @AssetTag = N'SSA23-002',
+  @ReturnCondition = N'normal',
+  @ReturnRemark = NULL,
+  @ReturnedBy = N'test';
 
-Better: capture id:
+-- 送修：Device=Maintenance + Log Open
+EXEC facprpo.PDA_usp_ReturnDevice
+  @AssetTag = N'SSA23-003',
+  @ReturnCondition = N'maintenance',
+  @ReturnRemark = N'screen cracked',
+  @ReturnedBy = N'test';
 
-```sql
-DECLARE @MaintenanceId INT;
-INSERT INTO dbo.PDA_Fact_MaintenanceLog (...);
-SET @MaintenanceId = SCOPE_IDENTITY();
+SELECT TOP 5 * FROM dbo.PDA_Fact_MaintenanceLog ORDER BY MaintenanceId DESC;
 ```
 
 ---
