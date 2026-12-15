@@ -74,34 +74,49 @@ GO
 
 ---
 
-## 2. Full Return SP (with MaintenanceLog INSERT)
+## 2. Full Return SP (MaintenanceLog + optional same-txn replace)
 
-Paste as `CREATE OR ALTER`. Flow: find Device → find open Loan → close Loan → update Device → **INSERT Log only when not normal** → COMMIT.
+Paste as `CREATE OR ALTER`.
 
-> If your live PK is `DeviceID` or status column is `Device_Status`, rename below to match.
+Flow:
+
+1. Find Device (In Operation) + open Loan  
+2. Close Loan + set returned Device → Spare / Maintenance  
+3. If not `normal` → INSERT MaintenanceLog (`Open`)  
+4. If `@ReplacementAssetTag` provided → Issue Spare replacement to same TM/Crew, fill `Replacement_*` on the log  
+5. COMMIT  
+
+> Access: when exchange, pass `@ReplacementAssetTag` into **Return** and do **not** call `IssueDeviceOne` again for that line.  
+> If your live PK is `DeviceID` or status column is `Device_Status`, rename below to match.  
+> Align `@CrewID` / Issue INSERT columns with your real `PDA_usp_IssueDevice` / Loan table.
 
 ```sql
 USE [DB_Facility];
 GO
 
 CREATE OR ALTER PROCEDURE facprpo.PDA_usp_ReturnDevice
-  @AssetTag          NVARCHAR(50),
-  @ReturnCondition   NVARCHAR(20),          -- Access passes 'normal' | 'maintenance'
-  @ReturnRemark      NVARCHAR(500) = NULL,
-  @ReturnedBy        NVARCHAR(100)
+  @AssetTag              NVARCHAR(50),
+  @ReturnCondition       NVARCHAR(20),          -- 'normal' | 'maintenance'
+  @ReturnRemark          NVARCHAR(500) = NULL,
+  @ReturnedBy            NVARCHAR(100),
+  @ReplacementAssetTag   NVARCHAR(50) = NULL    -- optional: direct replace on return
 AS
 BEGIN
   SET NOCOUNT ON;
   SET XACT_ABORT ON;
 
-  DECLARE @DeviceId       INT;
-  DECLARE @LoanId         INT;
-  DECLARE @TM             NVARCHAR(100);
-  DECLARE @CrewID         NVARCHAR(100);
-  DECLARE @NewStatus      NVARCHAR(20);
-  DECLARE @Cond           NVARCHAR(20);
-  DECLARE @MaintenanceId  INT;
-  DECLARE @Now            DATETIME2(7);
+  DECLARE @DeviceId              INT;
+  DECLARE @LoanId                INT;
+  DECLARE @TM                    NVARCHAR(100);
+  DECLARE @CrewID                NVARCHAR(100);
+  DECLARE @NewStatus             NVARCHAR(20);
+  DECLARE @Cond                  NVARCHAR(20);
+  DECLARE @MaintenanceId         INT;
+  DECLARE @Now                   DATETIME2(7);
+
+  DECLARE @ReplDeviceId          INT;
+  DECLARE @ReplLoanId            INT;
+  DECLARE @ReplTag               NVARCHAR(50);
 
   -- Normalize condition (Access may send Normal / Maintenance)
   SET @Cond = LOWER(LTRIM(RTRIM(@ReturnCondition)));
@@ -110,6 +125,7 @@ BEGIN
                      ELSE N'Maintenance'
                    END;
   SET @Now = SYSDATETIME();
+  SET @ReplTag = NULLIF(LTRIM(RTRIM(@ReplacementAssetTag)), N'');
 
   BEGIN TRY
     BEGIN TRAN;
@@ -151,17 +167,16 @@ BEGIN
     WHERE LoanId = @LoanId;
 
     --------------------------------------------------
-    -- 4) Update device: normal → Spare; else → Maintenance
+    -- 4) Update returned device: normal → Spare; else → Maintenance
     --------------------------------------------------
     UPDATE dbo.PDA_Dim_Device_Detail
     SET
       Status    = @NewStatus,
-      UpdatedAt = @Now   -- remove this line if column does not exist
+      UpdatedAt = @Now   -- remove if column does not exist
     WHERE DeviceId = @DeviceId;
 
     --------------------------------------------------
-    -- 5) Non-normal return → INSERT MaintenanceLog (same txn)
-    --    Columns match live PDA_Fact_MaintenanceLog designer
+    -- 5) Non-normal → INSERT MaintenanceLog (Open)
     --------------------------------------------------
     IF @Cond <> N'normal'
     BEGIN
@@ -197,7 +212,65 @@ BEGIN
       );
 
       SET @MaintenanceId = SCOPE_IDENTITY();
-      -- Replacement_* filled later after Access Issue (exchange), if needed
+    END
+
+    --------------------------------------------------
+    -- 6) Optional direct replace: Issue Spare to same TM/Crew
+    --------------------------------------------------
+    IF @ReplTag IS NOT NULL
+    BEGIN
+      IF @ReplTag = @AssetTag
+        THROW 50004, N'Replacement asset cannot equal returned asset.', 1;
+
+      SELECT @ReplDeviceId = d.DeviceId
+      FROM dbo.PDA_Dim_Device_Detail AS d WITH (UPDLOCK, ROWLOCK)
+      WHERE d.Facilities_Asset_No = @ReplTag
+        AND d.Status = N'Spare';
+
+      IF @ReplDeviceId IS NULL
+        THROW 50005, N'Replacement device not found or not Spare.', 1;
+
+      -- Insert new loan for replacement (align columns with your Issue SP)
+      INSERT INTO dbo.PDA_Fact_LoanTransaction
+      (
+        DeviceId,
+        Facilities_Asset_No,   -- remove if Loan table has no this column
+        TM_No,
+        CrewID,                -- remove if Loan table has no this column
+        IssuedAt,
+        IssueRemark,
+        IssuedBy
+      )
+      VALUES
+      (
+        @ReplDeviceId,
+        @ReplTag,
+        @TM,
+        @CrewID,
+        @Now,
+        N'Exchange for ' + @AssetTag,
+        @ReturnedBy
+      );
+
+      SET @ReplLoanId = SCOPE_IDENTITY();
+
+      UPDATE dbo.PDA_Dim_Device_Detail
+      SET
+        Status    = N'In Operation',
+        UpdatedAt = @Now
+      WHERE DeviceId = @ReplDeviceId;
+
+      -- Snapshot replacement onto the maintenance log (if created)
+      IF @MaintenanceId IS NOT NULL
+      BEGIN
+        UPDATE dbo.PDA_Fact_MaintenanceLog
+        SET
+          ReplacementDeviceId             = @ReplDeviceId,
+          Replacement_Facilities_Asset_No = @ReplTag,
+          ReplacementLoanId               = @ReplLoanId,
+          UpdatedAt                       = @Now
+        WHERE MaintenanceId = @MaintenanceId;
+      END
     END
 
     COMMIT;
@@ -207,7 +280,9 @@ BEGIN
       @DeviceId      AS DeviceId,
       @LoanId        AS LoanId,
       @NewStatus     AS NewStatus,
-      @MaintenanceId AS MaintenanceId;
+      @MaintenanceId AS MaintenanceId,
+      @ReplDeviceId  AS ReplacementDeviceId,
+      @ReplLoanId    AS ReplacementLoanId;
   END TRY
   BEGIN CATCH
     IF @@TRANCOUNT > 0 ROLLBACK;
@@ -217,25 +292,59 @@ END
 GO
 ```
 
+### Access (`ReturnDeviceOne`) when cart has exchange
+
+```vba
+Public Function ReturnDeviceOne(ByVal assetNo As String, _
+                                ByVal returnCondition As String, _
+                                ByVal returnRemark As String, _
+                                ByVal returnedBy As String, _
+                                Optional ByVal replacementAssetNo As Variant) As Boolean
+  Dim repl As Variant
+  If IsMissing(replacementAssetNo) Or Len(Trim$(Nz(replacementAssetNo, ""))) = 0 Then
+    repl = Null
+  Else
+    repl = CStr(replacementAssetNo)
+  End If
+
+  ReturnDeviceOne = modData_Sql.ExecStoredProc( _
+    "facprpo.PDA_usp_ReturnDevice", _
+    "@AssetTag", assetNo, _
+    "@ReturnCondition", LCase$(Nz(returnCondition, "normal")), _
+    "@ReturnRemark", EmptyToNull(returnRemark), _
+    "@ReturnedBy", returnedBy, _
+    "@ReplacementAssetTag", repl)
+End Function
+```
+
+In `ExecCartBySession` for `"return"`:
+
+```vba
+' ONE call only — do NOT IssueDeviceOne again for exchange
+ok = ReturnDeviceOne( _
+  Nz(rs!Facilities_Asset_No, ""), _
+  Nz(rs!ReturnCondition, "normal"), _
+  Nz(rs!Remark, ""), _
+  operatorName, _
+  Nz(rs!Exchanged_Facilities_Asset_No, Null))
+```
 
 Smoke test (SSMS):
 
 ```sql
--- Normal return: no new MaintenanceLog row
-EXEC facprpo.PDA_usp_ReturnDevice
-  @AssetTag = N'SSA23-002',
-  @ReturnCondition = N'normal',
-  @ReturnRemark = NULL,
-  @ReturnedBy = N'test';
-
--- Maintenance return: Device=Maintenance + Log Open
+-- Maintenance + direct replace
 EXEC facprpo.PDA_usp_ReturnDevice
   @AssetTag = N'SSA23-003',
   @ReturnCondition = N'maintenance',
   @ReturnRemark = N'screen cracked',
-  @ReturnedBy = N'test';
+  @ReturnedBy = N'test',
+  @ReplacementAssetTag = N'SSA23-010';
 
-SELECT TOP 5 * FROM dbo.PDA_Fact_MaintenanceLog ORDER BY MaintenanceId DESC;
+SELECT TOP 5
+  MaintenanceId, Facilities_Asset_No, MaintenanceStatus,
+  TM_No, Replacement_Facilities_Asset_No, ReplacementLoanId
+FROM dbo.PDA_Fact_MaintenanceLog
+ORDER BY MaintenanceId DESC;
 ```
 
 ---
