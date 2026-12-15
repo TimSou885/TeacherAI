@@ -73,11 +73,11 @@ GO
 
 ---
 
-## 2. Full Return SP（含 MaintenanceLog INSERT）
+## 2. Full Return SP (with MaintenanceLog INSERT)
 
-`CREATE OR ALTER` 整支貼上即可。順序：找 Device → 找開著 Loan → 結案 Loan → 改 Device → **非 normal 才 INSERT Log** → COMMIT。
+Paste as `CREATE OR ALTER`. Flow: find Device → find open Loan → close Loan → update Device → **INSERT Log only when not normal** → COMMIT.
 
-> 若你現有 Device 主鍵是 `DeviceID`、狀態欄是 `Device_Status`，把下面 `DeviceId`／`Status` 改成實際欄名。
+> If your live PK is `DeviceID` or status column is `Device_Status`, rename below to match.
 
 ```sql
 USE [DB_Facility];
@@ -85,7 +85,7 @@ GO
 
 CREATE OR ALTER PROCEDURE facprpo.PDA_usp_ReturnDevice
   @AssetTag          NVARCHAR(50),
-  @ReturnCondition   NVARCHAR(20),          -- Access 傳 'normal' | 'maintenance'
+  @ReturnCondition   NVARCHAR(20),          -- Access passes 'normal' | 'maintenance'
   @ReturnRemark      NVARCHAR(500) = NULL,
   @ReturnedBy        NVARCHAR(100)
 AS
@@ -101,6 +101,7 @@ BEGIN
   DECLARE @Cond           NVARCHAR(20);
   DECLARE @MaintenanceId  INT;
 
+  -- Normalize condition (Access may send Normal / Maintenance)
   SET @Cond = LOWER(LTRIM(RTRIM(@ReturnCondition)));
   SET @NewStatus = CASE
                      WHEN @Cond = N'normal' THEN N'Spare'
@@ -111,7 +112,7 @@ BEGIN
     BEGIN TRAN;
 
     --------------------------------------------------
-    -- ① 找借出中裝置
+    -- 1) Locate device currently In Operation
     --------------------------------------------------
     SELECT @DeviceId = d.DeviceId
     FROM dbo.PDA_Dim_Device_Detail AS d WITH (UPDLOCK, ROWLOCK)
@@ -122,12 +123,12 @@ BEGIN
       THROW 50002, N'Device not found or not In Operation.', 1;
 
     --------------------------------------------------
-    -- ② 找未結案 Loan（必須有）
+    -- 2) Locate open loan (required)
     --------------------------------------------------
     SELECT
       @LoanId       = lt.LoanId,
       @TM           = lt.TM_No,
-      @BorrowerName = NULL   -- 若 Loan／職員表有姓名欄，在此 SELECT 填入
+      @BorrowerName = NULL   -- fill from loan/staff table if you have a name column
     FROM dbo.PDA_Fact_LoanTransaction AS lt WITH (UPDLOCK, ROWLOCK)
     WHERE lt.DeviceId = @DeviceId
       AND lt.ReturnedAt IS NULL;
@@ -136,7 +137,7 @@ BEGIN
       THROW 50003, N'Open loan not found for device.', 1;
 
     --------------------------------------------------
-    -- ③ 結案 Loan
+    -- 3) Close the loan
     --------------------------------------------------
     UPDATE dbo.PDA_Fact_LoanTransaction
     SET
@@ -147,16 +148,16 @@ BEGIN
     WHERE LoanId = @LoanId;
 
     --------------------------------------------------
-    -- ④ 改 Device：normal→Spare；其餘→Maintenance
+    -- 4) Update device: normal → Spare; else → Maintenance
     --------------------------------------------------
     UPDATE dbo.PDA_Dim_Device_Detail
     SET
       Status    = @NewStatus,
-      UpdatedAt = SYSDATETIME()   -- 無 UpdatedAt 欄就刪此行
+      UpdatedAt = SYSDATETIME()   -- remove this line if column does not exist
     WHERE DeviceId = @DeviceId;
 
     --------------------------------------------------
-    -- ⑤ 送修／非 normal → INSERT MaintenanceLog（同一交易）
+    -- 5) Non-normal return → INSERT MaintenanceLog (same txn)
     --------------------------------------------------
     IF @Cond <> N'normal'
     BEGIN
@@ -186,12 +187,12 @@ BEGIN
       );
 
       SET @MaintenanceId = SCOPE_IDENTITY();
-      -- 換機替換機號由 Access 另一次 Issue 寫入；此處不處理
+      -- Replacement asset (exchange) is issued by Access in a separate Issue call
     END
 
     COMMIT;
 
-    -- 可選：回傳維修單號給 Access（Access 現可不讀）
+    -- Optional result set for Access (safe to ignore)
     SELECT
       @DeviceId      AS DeviceId,
       @LoanId        AS LoanId,
@@ -206,17 +207,17 @@ END
 GO
 ```
 
-驗收（SSMS）：
+Smoke test (SSMS):
 
 ```sql
--- 正常歸還：不應有新 Log
+-- Normal return: no new MaintenanceLog row
 EXEC facprpo.PDA_usp_ReturnDevice
   @AssetTag = N'SSA23-002',
   @ReturnCondition = N'normal',
   @ReturnRemark = NULL,
   @ReturnedBy = N'test';
 
--- 送修：Device=Maintenance + Log Open
+-- Maintenance return: Device=Maintenance + Log Open
 EXEC facprpo.PDA_usp_ReturnDevice
   @AssetTag = N'SSA23-003',
   @ReturnCondition = N'maintenance',
