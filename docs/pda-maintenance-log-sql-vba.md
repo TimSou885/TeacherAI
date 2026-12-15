@@ -74,49 +74,49 @@ GO
 
 ---
 
-## 2. Full Return SP (MaintenanceLog + optional same-txn replace)
+## 2. Return + IssueDeviceOne exchange (your current Access flow)
 
-Paste as `CREATE OR ALTER`.
+Keep **two** `ExecStoredProc` calls (same as `pda-correct-architecture.md`):
 
-Flow:
+```text
+ReturnDeviceOne(A, maintenance, ...)     -- 1st call
+  → close Loan A, Device A = Maintenance
+  → INSERT MaintenanceLog Open
+  → Replacement_* stay NULL
 
-1. Find Device (In Operation) + open Loan  
-2. Close Loan + set returned Device → Spare / Maintenance  
-3. If not `normal` → INSERT MaintenanceLog (`Open`)  
-4. If `@ReplacementAssetTag` provided → Issue Spare replacement to same TM/Crew, fill `Replacement_*` on the log  
-5. COMMIT  
+IssueDeviceOne(B, same TM, ...)          -- 2nd call (only if Exchanged_* filled)
+  → Issue Spare B to same person
 
-> Access: when exchange, pass `@ReplacementAssetTag` into **Return** and do **not** call `IssueDeviceOne` again for that line.  
-> If your live PK is `DeviceID` or status column is `Device_Status`, rename below to match.  
-> Align `@CrewID` / Issue INSERT columns with your real `PDA_usp_IssueDevice` / Loan table.
+LinkMaintenanceReplacement(A, B)         -- 3rd call (only after Issue OK)
+  → UPDATE Log: ReplacementDeviceId / Replacement_Facilities_Asset_No / ReplacementLoanId
+```
+
+`Replacement_*` is filled **after** Issue, not inside Return.
+
+### 2.1 Return SP — INSERT Log only (no Issue / no Replacement_*)
 
 ```sql
 USE [DB_Facility];
 GO
 
 CREATE OR ALTER PROCEDURE facprpo.PDA_usp_ReturnDevice
-  @AssetTag              NVARCHAR(50),
-  @ReturnCondition       NVARCHAR(20),          -- 'normal' | 'maintenance'
-  @ReturnRemark          NVARCHAR(500) = NULL,
-  @ReturnedBy            NVARCHAR(100),
-  @ReplacementAssetTag   NVARCHAR(50) = NULL    -- optional: direct replace on return
+  @AssetTag          NVARCHAR(50),
+  @ReturnCondition   NVARCHAR(20),          -- 'normal' | 'maintenance'
+  @ReturnRemark      NVARCHAR(500) = NULL,
+  @ReturnedBy        NVARCHAR(100)
 AS
 BEGIN
   SET NOCOUNT ON;
   SET XACT_ABORT ON;
 
-  DECLARE @DeviceId              INT;
-  DECLARE @LoanId                INT;
-  DECLARE @TM                    NVARCHAR(100);
-  DECLARE @CrewID                NVARCHAR(100);
-  DECLARE @NewStatus             NVARCHAR(20);
-  DECLARE @Cond                  NVARCHAR(20);
-  DECLARE @MaintenanceId         INT;
-  DECLARE @Now                   DATETIME2(7);
-
-  DECLARE @ReplDeviceId          INT;
-  DECLARE @ReplLoanId            INT;
-  DECLARE @ReplTag               NVARCHAR(50);
+  DECLARE @DeviceId       INT;
+  DECLARE @LoanId         INT;
+  DECLARE @TM             NVARCHAR(100);
+  DECLARE @CrewID         NVARCHAR(100);
+  DECLARE @NewStatus      NVARCHAR(20);
+  DECLARE @Cond           NVARCHAR(20);
+  DECLARE @MaintenanceId  INT;
+  DECLARE @Now            DATETIME2(7);
 
   -- Normalize condition (Access may send Normal / Maintenance)
   SET @Cond = LOWER(LTRIM(RTRIM(@ReturnCondition)));
@@ -125,7 +125,6 @@ BEGIN
                      ELSE N'Maintenance'
                    END;
   SET @Now = SYSDATETIME();
-  SET @ReplTag = NULLIF(LTRIM(RTRIM(@ReplacementAssetTag)), N'');
 
   BEGIN TRY
     BEGIN TRAN;
@@ -147,7 +146,7 @@ BEGIN
     SELECT
       @LoanId = lt.LoanId,
       @TM     = lt.TM_No,
-      @CrewID = NULL   -- set lt.CrewID here if LoanTransaction has that column
+      @CrewID = NULL   -- set lt.CrewID if LoanTransaction has that column
     FROM dbo.PDA_Fact_LoanTransaction AS lt WITH (UPDLOCK, ROWLOCK)
     WHERE lt.DeviceId = @DeviceId
       AND lt.ReturnedAt IS NULL;
@@ -167,7 +166,7 @@ BEGIN
     WHERE LoanId = @LoanId;
 
     --------------------------------------------------
-    -- 4) Update returned device: normal → Spare; else → Maintenance
+    -- 4) Update device: normal → Spare; else → Maintenance
     --------------------------------------------------
     UPDATE dbo.PDA_Dim_Device_Detail
     SET
@@ -176,7 +175,7 @@ BEGIN
     WHERE DeviceId = @DeviceId;
 
     --------------------------------------------------
-    -- 5) Non-normal → INSERT MaintenanceLog (Open)
+    -- 5) Non-normal → INSERT MaintenanceLog (Replacement_* left NULL)
     --------------------------------------------------
     IF @Cond <> N'normal'
     BEGIN
@@ -214,75 +213,13 @@ BEGIN
       SET @MaintenanceId = SCOPE_IDENTITY();
     END
 
-    --------------------------------------------------
-    -- 6) Optional direct replace: Issue Spare to same TM/Crew
-    --------------------------------------------------
-    IF @ReplTag IS NOT NULL
-    BEGIN
-      IF @ReplTag = @AssetTag
-        THROW 50004, N'Replacement asset cannot equal returned asset.', 1;
-
-      SELECT @ReplDeviceId = d.DeviceId
-      FROM dbo.PDA_Dim_Device_Detail AS d WITH (UPDLOCK, ROWLOCK)
-      WHERE d.Facilities_Asset_No = @ReplTag
-        AND d.Status = N'Spare';
-
-      IF @ReplDeviceId IS NULL
-        THROW 50005, N'Replacement device not found or not Spare.', 1;
-
-      -- Insert new loan for replacement (align columns with your Issue SP)
-      INSERT INTO dbo.PDA_Fact_LoanTransaction
-      (
-        DeviceId,
-        Facilities_Asset_No,   -- remove if Loan table has no this column
-        TM_No,
-        CrewID,                -- remove if Loan table has no this column
-        IssuedAt,
-        IssueRemark,
-        IssuedBy
-      )
-      VALUES
-      (
-        @ReplDeviceId,
-        @ReplTag,
-        @TM,
-        @CrewID,
-        @Now,
-        N'Exchange for ' + @AssetTag,
-        @ReturnedBy
-      );
-
-      SET @ReplLoanId = SCOPE_IDENTITY();
-
-      UPDATE dbo.PDA_Dim_Device_Detail
-      SET
-        Status    = N'In Operation',
-        UpdatedAt = @Now
-      WHERE DeviceId = @ReplDeviceId;
-
-      -- Snapshot replacement onto the maintenance log (if created)
-      IF @MaintenanceId IS NOT NULL
-      BEGIN
-        UPDATE dbo.PDA_Fact_MaintenanceLog
-        SET
-          ReplacementDeviceId             = @ReplDeviceId,
-          Replacement_Facilities_Asset_No = @ReplTag,
-          ReplacementLoanId               = @ReplLoanId,
-          UpdatedAt                       = @Now
-        WHERE MaintenanceId = @MaintenanceId;
-      END
-    END
-
     COMMIT;
 
-    -- Optional result set for Access (safe to ignore)
     SELECT
       @DeviceId      AS DeviceId,
       @LoanId        AS LoanId,
       @NewStatus     AS NewStatus,
-      @MaintenanceId AS MaintenanceId,
-      @ReplDeviceId  AS ReplacementDeviceId,
-      @ReplLoanId    AS ReplacementLoanId;
+      @MaintenanceId AS MaintenanceId;
   END TRY
   BEGIN CATCH
     IF @@TRANCOUNT > 0 ROLLBACK;
@@ -292,52 +229,116 @@ END
 GO
 ```
 
-### Access (`ReturnDeviceOne`) when cart has exchange
+### 2.2 Link SP — fill Replacement_* after IssueDeviceOne
 
-```vba
-Public Function ReturnDeviceOne(ByVal assetNo As String, _
-                                ByVal returnCondition As String, _
-                                ByVal returnRemark As String, _
-                                ByVal returnedBy As String, _
-                                Optional ByVal replacementAssetNo As Variant) As Boolean
-  Dim repl As Variant
-  If IsMissing(replacementAssetNo) Or Len(Trim$(Nz(replacementAssetNo, ""))) = 0 Then
-    repl = Null
-  Else
-    repl = CStr(replacementAssetNo)
-  End If
+Looks up the open Log for returned asset A, and the new open Loan for replacement B.
 
-  ReturnDeviceOne = modData_Sql.ExecStoredProc( _
-    "facprpo.PDA_usp_ReturnDevice", _
-    "@AssetTag", assetNo, _
-    "@ReturnCondition", LCase$(Nz(returnCondition, "normal")), _
-    "@ReturnRemark", EmptyToNull(returnRemark), _
-    "@ReturnedBy", returnedBy, _
-    "@ReplacementAssetTag", repl)
-End Function
+```sql
+CREATE OR ALTER PROCEDURE facprpo.PDA_usp_LinkMaintenanceReplacement
+  @ReturnedAssetTag      NVARCHAR(50),
+  @ReplacementAssetTag   NVARCHAR(50)
+AS
+BEGIN
+  SET NOCOUNT ON;
+  SET XACT_ABORT ON;
+
+  DECLARE @MaintenanceId  INT;
+  DECLARE @ReplDeviceId   INT;
+  DECLARE @ReplLoanId     INT;
+  DECLARE @Now            DATETIME2(7) = SYSDATETIME();
+
+  BEGIN TRY
+    BEGIN TRAN;
+
+    -- Open / InProgress log for the returned (faulty) device
+    SELECT TOP (1) @MaintenanceId = m.MaintenanceId
+    FROM dbo.PDA_Fact_MaintenanceLog AS m WITH (UPDLOCK, ROWLOCK)
+    WHERE m.Facilities_Asset_No = @ReturnedAssetTag
+      AND m.MaintenanceStatus IN (N'Open', N'InProgress')
+    ORDER BY m.MaintenanceId DESC;
+
+    IF @MaintenanceId IS NULL
+      THROW 50006, N'Open maintenance log not found for returned asset.', 1;
+
+    -- Replacement device + its open loan (just issued)
+    SELECT @ReplDeviceId = d.DeviceId
+    FROM dbo.PDA_Dim_Device_Detail AS d
+    WHERE d.Facilities_Asset_No = @ReplacementAssetTag
+      AND d.Status = N'In Operation';
+
+    IF @ReplDeviceId IS NULL
+      THROW 50007, N'Replacement device not In Operation.', 1;
+
+    SELECT TOP (1) @ReplLoanId = lt.LoanId
+    FROM dbo.PDA_Fact_LoanTransaction AS lt
+    WHERE lt.DeviceId = @ReplDeviceId
+      AND lt.ReturnedAt IS NULL
+    ORDER BY lt.LoanId DESC;
+
+    IF @ReplLoanId IS NULL
+      THROW 50008, N'Open loan not found for replacement device.', 1;
+
+    UPDATE dbo.PDA_Fact_MaintenanceLog
+    SET
+      ReplacementDeviceId             = @ReplDeviceId,
+      Replacement_Facilities_Asset_No = @ReplacementAssetTag,
+      ReplacementLoanId               = @ReplLoanId,
+      UpdatedAt                       = @Now
+    WHERE MaintenanceId = @MaintenanceId;
+
+    COMMIT;
+  END TRY
+  BEGIN CATCH
+    IF @@TRANCOUNT > 0 ROLLBACK;
+    THROW;
+  END CATCH
+END
+GO
 ```
 
-In `ExecCartBySession` for `"return"`:
+### 2.3 Access — ExecCart return + exchange
 
 ```vba
-' ONE call only — do NOT IssueDeviceOne again for exchange
+' return cart line
 ok = ReturnDeviceOne( _
   Nz(rs!Facilities_Asset_No, ""), _
   Nz(rs!ReturnCondition, "normal"), _
   Nz(rs!Remark, ""), _
-  operatorName, _
-  Nz(rs!Exchanged_Facilities_Asset_No, Null))
+  operatorName)
+
+If ok And Len(Nz(rs!Exchanged_Facilities_Asset_No, "")) > 0 Then
+  ' existing Issue path — unchanged
+  ok = IssueDeviceOne( _
+    Nz(rs!Exchanged_Facilities_Asset_No, ""), _
+    Nz(rs!TM, ""), _
+    Nz(rs!CrewID, ""), _                 ' if you already pass CrewID
+    "Exchange for " & Nz(rs!Facilities_Asset_No, ""), _
+    operatorName)
+
+  ' then link Replacement_* onto the maintenance log
+  If ok And LCase$(Nz(rs!ReturnCondition, "normal")) <> "normal" Then
+    ok = modData_Sql.ExecStoredProc( _
+      "facprpo.PDA_usp_LinkMaintenanceReplacement", _
+      "@ReturnedAssetTag", Nz(rs!Facilities_Asset_No, ""), _
+      "@ReplacementAssetTag", Nz(rs!Exchanged_Facilities_Asset_No, ""))
+  End If
+End If
 ```
 
-Smoke test (SSMS):
+Smoke test:
 
 ```sql
--- Maintenance + direct replace
+-- 1) Return maintenance (Log Open, Replacement_* NULL)
 EXEC facprpo.PDA_usp_ReturnDevice
-  @AssetTag = N'SSA23-003',
-  @ReturnCondition = N'maintenance',
-  @ReturnRemark = N'screen cracked',
-  @ReturnedBy = N'test',
+  @AssetTag = N'SSA23-003', @ReturnCondition = N'maintenance',
+  @ReturnRemark = N'screen cracked', @ReturnedBy = N'test';
+
+-- 2) Issue replacement via your existing Issue SP / Access IssueDeviceOne
+-- EXEC facprpo.PDA_usp_IssueDevice ...
+
+-- 3) Link
+EXEC facprpo.PDA_usp_LinkMaintenanceReplacement
+  @ReturnedAssetTag = N'SSA23-003',
   @ReplacementAssetTag = N'SSA23-010';
 
 SELECT TOP 5
