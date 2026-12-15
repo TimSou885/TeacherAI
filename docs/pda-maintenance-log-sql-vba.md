@@ -363,7 +363,7 @@ SELECT
   m.DeviceId,
   m.Facilities_Asset_No,
   m.TM_No,
-  m.SuggestedBorrowerName,
+  m.CrewID,
   m.FaultDescription,
   m.ReturnCondition,
   m.ReportedAt,
