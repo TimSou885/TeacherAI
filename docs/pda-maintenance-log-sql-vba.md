@@ -6,42 +6,43 @@
 USE [DB_Facility];
 GO
 
+-- Live schema (SSMS designer). Prefer DEFAULT (SYSDATETIME()) on ReportedAt/CreatedAt/UpdatedAt.
 CREATE TABLE dbo.PDA_Fact_MaintenanceLog (
-  MaintenanceId              INT IDENTITY(1,1) NOT NULL
+  MaintenanceId                   INT IDENTITY(1,1) NOT NULL
     CONSTRAINT PK_PDA_Fact_MaintenanceLog PRIMARY KEY,
 
-  DeviceId                   INT NOT NULL,
-  Facilities_Asset_No        NVARCHAR(50) NOT NULL,
+  DeviceId                        INT NOT NULL,
+  Facilities_Asset_No             NVARCHAR(50) NOT NULL,
 
-  LoanId                     INT NULL,
+  LoanId                          INT NULL,
+  TM_No                           NVARCHAR(100) NULL,
+  CrewID                          NVARCHAR(100) NULL,
 
-  TM_No                      NVARCHAR(50) NULL,
-  SuggestedBorrowerName      NVARCHAR(100) NULL,
-
-  ReplacementDeviceId        INT NULL,
+  ReplacementDeviceId             INT NULL,
   Replacement_Facilities_Asset_No NVARCHAR(50) NULL,
-  ReplacementLoanId          INT NULL,
+  ReplacementLoanId               INT NULL,
 
-  ReturnCondition            NVARCHAR(20) NULL,
-  FaultDescription           NVARCHAR(500) NULL,
-  ReportedAt                 DATETIME2(7) NOT NULL
+  ReturnCondition                 NVARCHAR(20) NULL,
+  FaultDescription                NVARCHAR(500) NULL,
+
+  ReportedAt                      DATETIME2(7) NOT NULL
     CONSTRAINT DF_MaintLog_ReportedAt DEFAULT (SYSDATETIME()),
-  ReportedBy                 NVARCHAR(100) NOT NULL,
+  ReportedBy                      NVARCHAR(100) NOT NULL,
 
-  MaintenanceStatus          NVARCHAR(20) NOT NULL
+  MaintenanceStatus               NVARCHAR(20) NOT NULL
     CONSTRAINT DF_MaintLog_Status DEFAULT (N'Open'),
 
-  StartedAt                  DATETIME2(7) NULL,
-  CompletedAt                DATETIME2(7) NULL,
-  CancelledAt                DATETIME2(7) NULL,
+  StartedAt                       DATETIME2(7) NULL,
+  CompletedAt                     DATETIME2(7) NULL,
+  CancelledAt                     DATETIME2(7) NULL,
 
-  HandledBy                  NVARCHAR(100) NULL,
-  ResolutionNotes            NVARCHAR(500) NULL,
-  CancelReason               NVARCHAR(500) NULL,
+  HandledBy                       NVARCHAR(100) NULL,
+  ResolutionNotes                 NVARCHAR(500) NULL,
+  CancelReason                    NVARCHAR(500) NULL,
 
-  CreatedAt                  DATETIME2(7) NOT NULL
+  CreatedAt                       DATETIME2(7) NOT NULL
     CONSTRAINT DF_MaintLog_CreatedAt DEFAULT (SYSDATETIME()),
-  UpdatedAt                  DATETIME2(7) NOT NULL
+  UpdatedAt                       DATETIME2(7) NOT NULL
     CONSTRAINT DF_MaintLog_UpdatedAt DEFAULT (SYSDATETIME()),
 
   CONSTRAINT CK_MaintLog_Status CHECK (
@@ -95,11 +96,12 @@ BEGIN
 
   DECLARE @DeviceId       INT;
   DECLARE @LoanId         INT;
-  DECLARE @TM             NVARCHAR(50);
-  DECLARE @BorrowerName   NVARCHAR(100);
+  DECLARE @TM             NVARCHAR(100);
+  DECLARE @CrewID         NVARCHAR(100);
   DECLARE @NewStatus      NVARCHAR(20);
   DECLARE @Cond           NVARCHAR(20);
   DECLARE @MaintenanceId  INT;
+  DECLARE @Now            DATETIME2(7);
 
   -- Normalize condition (Access may send Normal / Maintenance)
   SET @Cond = LOWER(LTRIM(RTRIM(@ReturnCondition)));
@@ -107,6 +109,7 @@ BEGIN
                      WHEN @Cond = N'normal' THEN N'Spare'
                      ELSE N'Maintenance'
                    END;
+  SET @Now = SYSDATETIME();
 
   BEGIN TRY
     BEGIN TRAN;
@@ -126,9 +129,9 @@ BEGIN
     -- 2) Locate open loan (required)
     --------------------------------------------------
     SELECT
-      @LoanId       = lt.LoanId,
-      @TM           = lt.TM_No,
-      @BorrowerName = NULL   -- fill from loan/staff table if you have a name column
+      @LoanId = lt.LoanId,
+      @TM     = lt.TM_No,
+      @CrewID = NULL   -- set lt.CrewID here if LoanTransaction has that column
     FROM dbo.PDA_Fact_LoanTransaction AS lt WITH (UPDLOCK, ROWLOCK)
     WHERE lt.DeviceId = @DeviceId
       AND lt.ReturnedAt IS NULL;
@@ -141,7 +144,7 @@ BEGIN
     --------------------------------------------------
     UPDATE dbo.PDA_Fact_LoanTransaction
     SET
-      ReturnedAt      = SYSDATETIME(),
+      ReturnedAt      = @Now,
       ReturnCondition = @Cond,
       ReturnRemark    = @ReturnRemark,
       ReturnedBy      = @ReturnedBy
@@ -153,11 +156,12 @@ BEGIN
     UPDATE dbo.PDA_Dim_Device_Detail
     SET
       Status    = @NewStatus,
-      UpdatedAt = SYSDATETIME()   -- remove this line if column does not exist
+      UpdatedAt = @Now   -- remove this line if column does not exist
     WHERE DeviceId = @DeviceId;
 
     --------------------------------------------------
     -- 5) Non-normal return → INSERT MaintenanceLog (same txn)
+    --    Columns match live PDA_Fact_MaintenanceLog designer
     --------------------------------------------------
     IF @Cond <> N'normal'
     BEGIN
@@ -167,11 +171,14 @@ BEGIN
         Facilities_Asset_No,
         LoanId,
         TM_No,
-        SuggestedBorrowerName,
+        CrewID,
         ReturnCondition,
         FaultDescription,
+        ReportedAt,
         ReportedBy,
-        MaintenanceStatus
+        MaintenanceStatus,
+        CreatedAt,
+        UpdatedAt
       )
       VALUES
       (
@@ -179,15 +186,18 @@ BEGIN
         @AssetTag,
         @LoanId,
         @TM,
-        @BorrowerName,
+        @CrewID,
         @Cond,
         @ReturnRemark,
+        @Now,
         @ReturnedBy,
-        N'Open'
+        N'Open',
+        @Now,
+        @Now
       );
 
       SET @MaintenanceId = SCOPE_IDENTITY();
-      -- Replacement asset (exchange) is issued by Access in a separate Issue call
+      -- Replacement_* filled later after Access Issue (exchange), if needed
     END
 
     COMMIT;
@@ -206,6 +216,7 @@ BEGIN
 END
 GO
 ```
+
 
 Smoke test (SSMS):
 
