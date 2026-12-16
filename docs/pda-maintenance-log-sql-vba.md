@@ -586,7 +586,69 @@ End Function
 
 ---
 
-## 7. Form sketch — `FrmMaintenance` buttons
+## 7. Form UI — `FrmMaintenance`
+
+Access form: **Split Form**（上 Continuous 清單、下單筆明細）或主表單 + 子表單。  
+RecordSource：`dbo_vw_PDA_OpenMaintenance`（只 Open / InProgress）。
+
+### Wireframe
+
+```text
+┌─ FrmMaintenance ─ Maintenance Desk ──────────────────────────────┐
+│  Filter: [All ▼] [Open] [InProgress]     Scan Asset: [________] 🔍│
+│                                                                   │
+│  ┌─ Open list (continuous / datasheet) ─────────────────────────┐ │
+│  │ Asset      Status      TM_No    CrewID   Reported   Repl?    │ │
+│  │ SSA23-003  InProgress  TM102    C-88     12/15 09:12  SSA23-010│ │
+│  │ SSA23-017  Open        TM055    —        12/15 10:40  —       │ │
+│  │ …                                                             │ │
+│  └───────────────────────────────────────────────────────────────┘ │
+│                                                                   │
+│  ┌─ Selected row detail ────────────────────────────────────────┐ │
+│  │ Asset No     [SSA23-003      ]   Device Status [Maintenance] │ │
+│  │ Maint Status [InProgress     ]   Reported At   [12/15 09:12] │ │
+│  │ Suggested TM [TM102          ]   CrewID        [C-88       ] │ │
+│  │ Replacement  [SSA23-010      ]   (blank = no exchange)       │ │
+│  │ Fault        [screen cracked_______________________________] │ │
+│  │ Resolution   [_____________________________________________] │ │
+│  │ Cancel reason[_____________________________________________] │ │
+│  │                                                              │ │
+│  │ [Start]  [Complete → Spare]  [Cancel]                        │ │
+│  │ [Issue to suggested TM]      [Swap back (return Repl + Issue)]│ │
+│  │                                              [Refresh] [Close]│ │
+│  └──────────────────────────────────────────────────────────────┘ │
+└───────────────────────────────────────────────────────────────────┘
+```
+
+### Control map
+
+| Control | Bound / unbound | Note |
+|---------|-----------------|------|
+| List | Continuous / Split | `Facilities_Asset_No`, `MaintenanceStatus`, `TM_No`, `CrewID`, `ReportedAt`, `Replacement_Facilities_Asset_No` |
+| `txtAsset` | bound | read-only |
+| `txtMaintStatus` | bound | Open / InProgress |
+| `txtSuggestedTM` | bound `TM_No` | snapshot from Return |
+| `txtCrewID` | bound | optional |
+| `txtReplacement` | bound | blank if no exchange |
+| `txtFault` | bound `FaultDescription` | |
+| `txtResolutionNotes` | unbound or bound | used by Complete |
+| `txtCancelReason` | unbound | used by Cancel |
+| `btnStart` | | → Start SP |
+| `btnComplete` | | → Complete SP → Device Spare |
+| `btnCancel` | | → Cancel SP |
+| `btnIssueSuggested` | | open Issue / prefill TM + Asset after Complete |
+| `btnSwapBack` | | only if Replacement filled: return B then issue A |
+| `btnRefresh` / `btnClose` | | |
+
+### Button enable rules
+
+| Status | Start | Complete | Cancel | Issue suggested | Swap back |
+|--------|-------|----------|--------|-----------------|-----------|
+| Open | ✓ | ✓ | ✓ | after Complete | if Repl filled + after Complete |
+| InProgress | — | ✓ | ✓ | after Complete | if Repl filled + after Complete |
+| (row gone after Complete) | — | — | — | from prompt / Issue form | from prompt |
+
+### Button code sketch
 
 ```vba
 Private Sub btnStart_Click()
