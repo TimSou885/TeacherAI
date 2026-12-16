@@ -464,29 +464,61 @@ GO
 
 ---
 
-## 4. View: open maintenance + suggested recipient
+## 4. View: `vw_PDA_OpenMaintenance`（對齊 FrmMaintenance UI）
+
+只回 Open / InProgress。欄位順序＝表單常用順序。  
+Access 連結後名稱通常是 `dbo_vw_PDA_OpenMaintenance`。
+
+| UI 區 | 欄位 |
+|-------|------|
+| Datasheet（上） | `Facilities_Asset_No`, `MaintenanceStatus`, `TM_No`, `CrewID`, `ReportedAt`, `Replacement_Facilities_Asset_No` |
+| Form 明細（下） | 同上 + `DeviceStatus`, `FaultDescription`, `ReportedBy`, `StartedAt`, `HasReplacement`, `SuggestedAction` |
+| 隱藏／程式用 | `MaintenanceId`, `DeviceId`, `LoanId`, `ReplacementDeviceId`, `ReplacementLoanId` |
+| 不進 view（表單 unbound） | Resolution notes、Cancel reason（Complete／Cancel 時才寫入 Log） |
 
 ```sql
 CREATE OR ALTER VIEW dbo.vw_PDA_OpenMaintenance AS
 SELECT
+  -- keys (ColumnHidden = True on form)
   m.MaintenanceId,
   m.DeviceId,
+  m.LoanId,
+
+  -- datasheet + detail
   m.Facilities_Asset_No,
-  m.TM_No,
-  m.CrewID,
-  m.FaultDescription,
-  m.ReturnCondition,
-  m.ReportedAt,
-  m.ReportedBy,
   m.MaintenanceStatus,
+  m.TM_No,                          -- Suggested TM
+  m.CrewID,
+  m.ReportedAt,
   m.Replacement_Facilities_Asset_No,
+
+  -- detail only (hide from datasheet via ColumnHidden)
+  d.Status AS DeviceStatus,
+  m.FaultDescription,
+  m.ReportedBy,
   m.StartedAt,
-  d.Status AS DeviceStatus
-FROM dbo.PDA_Fact_MaintenanceLog m
-JOIN dbo.PDA_Dim_Device_Detail d ON d.DeviceId = m.DeviceId
+  m.ReturnCondition,
+
+  -- exchange helpers
+  m.ReplacementDeviceId,
+  m.ReplacementLoanId,
+  CAST(CASE
+         WHEN NULLIF(LTRIM(RTRIM(m.Replacement_Facilities_Asset_No)), N'') IS NULL
+         THEN 0 ELSE 1
+       END AS bit) AS HasReplacement,
+  CAST(CASE
+         WHEN NULLIF(LTRIM(RTRIM(m.Replacement_Facilities_Asset_No)), N'') IS NULL
+         THEN N'Reissue'      -- Complete → Issue to TM_No
+         ELSE N'SwapBack'     -- Complete → return Repl → Issue original
+       END AS nvarchar(20)) AS SuggestedAction
+FROM dbo.PDA_Fact_MaintenanceLog AS m
+INNER JOIN dbo.PDA_Dim_Device_Detail AS d
+  ON d.DeviceId = m.DeviceId
 WHERE m.MaintenanceStatus IN (N'Open', N'InProgress');
 GO
 ```
+
+> 若 Device 表有 `DeviceSN`／型號欄且畫面要顯示，再加 `d.DeviceSN` 等；沒有就不要加。
 
 ---
 
@@ -620,25 +652,56 @@ RecordSource：`dbo_vw_PDA_OpenMaintenance`（只 Open / InProgress）。
 └───────────────────────────────────────────────────────────────────┘
 ```
 
-### Control map
+### Control map（對齊 view）
 
-| Control | Bound / unbound | Note |
-|---------|-----------------|------|
-| List | Continuous / Split | `Facilities_Asset_No`, `MaintenanceStatus`, `TM_No`, `CrewID`, `ReportedAt`, `Replacement_Facilities_Asset_No` |
-| `txtAsset` | bound | read-only |
-| `txtMaintStatus` | bound | Open / InProgress |
-| `txtSuggestedTM` | bound `TM_No` | snapshot from Return |
-| `txtCrewID` | bound | optional |
-| `txtReplacement` | bound | blank if no exchange |
-| `txtFault` | bound `FaultDescription` | |
-| `txtResolutionNotes` | unbound or bound | used by Complete |
-| `txtCancelReason` | unbound | used by Cancel |
-| `btnStart` | | → Start SP |
-| `btnComplete` | | → Complete SP → Device Spare |
-| `btnCancel` | | → Cancel SP |
-| `btnIssueSuggested` | | open Issue / prefill TM + Asset after Complete |
-| `btnSwapBack` | | only if Replacement filled: return B then issue A |
-| `btnRefresh` / `btnClose` | | |
+| Control | Bound to | Datasheet | Form |
+|---------|----------|-----------|------|
+| `txtAsset` | `Facilities_Asset_No` | show | show |
+| `txtMaintStatus` | `MaintenanceStatus` | show | show |
+| `txtSuggestedTM` | `TM_No` | show | show |
+| `txtCrewID` | `CrewID` | show | show |
+| `txtReportedAt` | `ReportedAt` | show | show |
+| `txtReplacement` | `Replacement_Facilities_Asset_No` | show | show |
+| `txtDeviceStatus` | `DeviceStatus` | hide | show |
+| `txtFault` | `FaultDescription` | hide | show |
+| `txtReportedBy` | `ReportedBy` | hide | show（可選） |
+| `txtStartedAt` | `StartedAt` | hide | show（可選） |
+| `txtSuggestedAction` | `SuggestedAction` | hide | show（Reissue / SwapBack） |
+| `chkHasReplacement` | `HasReplacement` | hide | 用來啟用 Swap back |
+| `txtResolutionNotes` | unbound | — | Complete 輸入 |
+| `txtCancelReason` | unbound | — | Cancel 輸入 |
+| `MaintenanceId` 等 | keys | hide | hide／程式用 |
+| `btnStart` / `btnComplete` / `btnCancel` | | | |
+| `btnIssueSuggested` | | | `SuggestedAction=Reissue` 時 |
+| `btnSwapBack` | | | `HasReplacement=1` 時 |
+
+### Form_Load — Datasheet 只留清單欄
+
+```vba
+Private Sub Form_Load()
+  ' Datasheet columns (top)
+  Me.Facilities_Asset_No.ColumnHidden = False
+  Me.MaintenanceStatus.ColumnHidden = False
+  Me.TM_No.ColumnHidden = False
+  Me.CrewID.ColumnHidden = False
+  Me.ReportedAt.ColumnHidden = False
+  Me.Replacement_Facilities_Asset_No.ColumnHidden = False
+
+  ' Hide from datasheet (still on form detail / for code)
+  Me.MaintenanceId.ColumnHidden = True
+  Me.DeviceId.ColumnHidden = True
+  Me.LoanId.ColumnHidden = True
+  Me.DeviceStatus.ColumnHidden = True
+  Me.FaultDescription.ColumnHidden = True
+  Me.ReportedBy.ColumnHidden = True
+  Me.StartedAt.ColumnHidden = True
+  Me.ReturnCondition.ColumnHidden = True
+  Me.ReplacementDeviceId.ColumnHidden = True
+  Me.ReplacementLoanId.ColumnHidden = True
+  Me.HasReplacement.ColumnHidden = True
+  Me.SuggestedAction.ColumnHidden = True
+End Sub
+```
 
 ### Button enable rules
 
